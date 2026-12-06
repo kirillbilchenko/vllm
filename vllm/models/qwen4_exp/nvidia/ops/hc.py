@@ -580,7 +580,7 @@ def hc_down_silu_fp8(
     n = rank + hc_count
     if num_tokens > _HC_DOWN_FP8_MAX_M:
         # Compute-bound prefill: one dequantized BF16 GEMM beats split-K.
-        w = w_down[:n].to(xn.dtype) * w_scale[:n, None].to(xn.dtype)
+        w = (w_down[:n].float() * w_scale[:n, None]).to(xn.dtype)
         down = torch.nn.functional.linear(xn, w)
         return hc_silu(down[:, :rank], hc_count), down[:, rank:]
     block_m, block_n, block_k, split_k, num_warps, num_stages = next(

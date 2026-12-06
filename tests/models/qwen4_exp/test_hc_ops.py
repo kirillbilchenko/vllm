@@ -346,7 +346,7 @@ def _dequant(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
 
 @requires_fp8
 @pytest.mark.parametrize("hidden,rank", [(2560, 320), (2048, 256)])
-@pytest.mark.parametrize("num_tokens", [1, 2, 7, 16, 33, 64, 65, 1000])
+@pytest.mark.parametrize("num_tokens", [1, 2, 7, 16, 33, 64, 65, 1000, 1025, 2048])
 def test_hc_down_silu_fp8(hidden: int, rank: int, num_tokens: int) -> None:
     hd = HC * hidden
     down_n = rank + HC + (-(rank + HC)) % 16
@@ -360,10 +360,13 @@ def test_hc_down_silu_fp8(hidden: int, rank: int, num_tokens: int) -> None:
 
     actual_lr, actual_inj = hc_down_silu_fp8(xn, q, scale, rank, HC)
 
-    down_ref = F.linear(
-        xn.float(), _dequant(q[: rank + HC], scale[: rank + HC]).float()
-    )
-    down_ref = down_ref.bfloat16()
+    w_ref = _dequant(q[: rank + HC], scale[: rank + HC])
+    if num_tokens > 1024:
+        # The fallback is the BF16 path on dequantized weights; cuBLAS's BF16
+        # GEMM itself exceeds this tolerance against an FP32 reference.
+        down_ref = F.linear(xn, w_ref)
+    else:
+        down_ref = F.linear(xn.float(), w_ref.float()).bfloat16()
     torch.testing.assert_close(
         actual_lr, hc_silu(down_ref[:, :rank], HC), atol=1e-2, rtol=1e-2
     )
