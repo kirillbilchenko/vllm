@@ -626,6 +626,42 @@ def test_hisparse_snapshot_eviction(evict_host):
     assert manager.reset_prefix_cache()
 
 
+def test_hisparse_evicts_snapshot_that_can_free_host_space():
+    """A pending write keeps the older prefix's host blocks leased."""
+    size = HISPARSE_BLOCK_SIZE
+    manager = make_hisparse_kv_cache_manager(32, 4, enable_caching=True)
+    coordinator = get_hisparse_coordinator(manager)
+    tokens = list(range(2 * size))
+    older = make_request("older", tokens, size, sha256)
+    assert _allocate_scheduled(manager, older, size)
+    older.num_computed_tokens = size
+    _publish_hisparse_pages(manager)
+
+    other = make_request("other", [99] * size, size, sha256)
+    assert _allocate_scheduled(manager, other, size)
+    _publish_hisparse_pages(manager)
+    manager.free(other)
+
+    # Finish the older request with its second page still in flight.
+    assert _allocate_scheduled(manager, older, size)
+    older.num_computed_tokens += size
+    (write,) = _build_transfer_command(manager).page_transfers
+    counts = {write.transfer_id: 1}
+    coordinator.update_transfers(counts, {})
+    older.status = RequestStatus.FINISHED_STOPPED
+    manager.free(older)
+
+    replay = make_request("replay", tokens[:size] + [42], size, sha256)
+    assert manager.get_computed_blocks(replay)[1] == size
+    incoming = make_request("incoming", [55] * size, size, sha256)
+    assert _allocate_scheduled(manager, incoming, size)
+    coordinator.update_transfers({}, counts)
+    assert manager.get_computed_blocks(replay)[1] == size
+    _publish_hisparse_pages(manager)
+    manager.free(incoming)
+    assert manager.reset_prefix_cache()
+
+
 def test_hisparse_indexer_offload_is_capped_by_missing_host_prefix():
     manager = make_hisparse_kv_cache_manager(
         32,

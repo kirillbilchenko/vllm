@@ -163,8 +163,9 @@ class SnapshotCache:
         if key in self.lru:
             self._evict_first[key] = self.lru.pop(key)
 
-    def evict_in_order(self) -> Iterator[BlockHash]:
+    def evict_in_order(self, pool: SnapshotBlockPool) -> Iterator[BlockHash]:
         """Yield each evicted prefix after its blocks return to their pools."""
+        target = pool._weak_self
         tail_first = self.eviction_policy is SnapshotEvictionPolicy.TAIL_FIRST
         # A shared prefix gets one trip to the back of LRU per allocation.
         remaining = len(self._evict_first) + len(self.lru)
@@ -180,7 +181,12 @@ class SnapshotCache:
             check_readers = first_pass or not tail_first
             if defer_shared or (
                 check_readers
-                and all(b.ref_cnt for b in chain.from_iterable(node.blocks))
+                # Idle blocks in another pool cannot satisfy this allocation.
+                # Allow a second pass to expose ancestors of a pinned leaf.
+                and all(
+                    b.ref_cnt or (first_pass and b.pool is not target)
+                    for b in chain.from_iterable(node.blocks)
+                )
             ):
                 self.lru[key] = None
             else:
