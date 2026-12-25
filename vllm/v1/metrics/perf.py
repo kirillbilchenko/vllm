@@ -123,6 +123,10 @@ class ExecutionContext:
     # Per-request records: (num_tokens, context_len, is_prefill)
     requests: list[tuple[int, int, bool]] = field(default_factory=list)
 
+    # Sum of distinct expert IDs within each captured layer, before rejection.
+    observed_moe_layers: int = 0
+    active_expert_sum: int = 0
+
     def add(self, num_tokens: int, context_len: int, is_prefill: bool) -> None:
         """Add a single request's statistics to this batch context."""
         self.requests.append((num_tokens, context_len, is_prefill))
@@ -1286,14 +1290,19 @@ class FfnMetrics(ComponentMetrics):
         if Lm:
             # MoE routed expert reads
             if E:
-                # FIXME: Assume perfect load balancing for now.
-                num_activated_experts = min(num_activated_tokens, num_experts)
+                active_expert_sum = min(num_activated_tokens, num_experts) * Lm
+                if (
+                    self.pp_size == self.ffn_ep_size == 1
+                    and ctx.observed_moe_layers == Lm
+                    and 0 < ctx.active_expert_sum <= active_expert_sum
+                ):
+                    active_expert_sum = ctx.active_expert_sum
 
                 read_bytes["routed_up_gate_input"] = int(
                     num_activated_tokens * D * self.activation_byte_size * Lm
                 )
                 read_bytes["routed_up_gate_weights"] = int(
-                    2 * D * MI * num_activated_experts * self.weight_byte_size * Lm
+                    2 * D * MI * active_expert_sum * self.weight_byte_size
                 )
                 read_bytes["routed_silu_input"] = int(
                     2 * num_activated_tokens * MI * self.activation_byte_size * Lm
@@ -1302,7 +1311,7 @@ class FfnMetrics(ComponentMetrics):
                     num_activated_tokens * MI * self.activation_byte_size * Lm
                 )
                 read_bytes["routed_down_weights"] = int(
-                    D * MI * num_activated_experts * self.weight_byte_size * Lm
+                    D * MI * active_expert_sum * self.weight_byte_size
                 )
 
             # MoE shared expert reads
@@ -1533,13 +1542,17 @@ class ModelMetrics:
         return total
 
     def get_step_perf_stats_per_gpu(
-        self, scheduler_output: SchedulerOutput
+        self,
+        scheduler_output: SchedulerOutput,
+        observed_expert_counts: list[int] | None = None,
     ) -> PerfStats:
         """Calculate perf stats for the current step based on scheduled tokens."""
         t0 = time.monotonic()
 
-        # Build a single batch context
         ctx = ExecutionContext()
+        if observed_expert_counts is not None:
+            ctx.observed_moe_layers = len(observed_expert_counts)
+            ctx.active_expert_sum = sum(observed_expert_counts)
 
         # Process new requests (these are in prefill phase)
         for new_req in scheduler_output.scheduled_new_reqs:

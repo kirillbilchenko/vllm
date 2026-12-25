@@ -100,6 +100,18 @@ These metrics are available via `--enable-mfu-metrics`:
 
 --8<-- "gen:metrics-mfu"
 
+When both `--enable-mfu-metrics` and `--enable-return-routed-experts` are on,
+CUDA workers count distinct experts per layer from the current forward pass.
+The routed weight read estimate counts each expert once per layer, including
+experts used by rejected draft tokens. The count excludes padded rows.
+Activations, FLOPs and shared experts keep their existing estimates.
+
+This applies to single-GPU and tensor-parallel serving with a complete capture.
+Other configurations, including data and expert parallelism, retain the
+estimate based on token count and top-k. Returning routes has its own memory
+and transfer cost. Reported bytes are estimates of weight use and do not
+measure physical memory traffic or cache hits.
+
 ## Custom Histogram Buckets
 
 The core engine histograms ship with default bucket boundaries tuned for

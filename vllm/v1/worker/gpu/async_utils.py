@@ -259,6 +259,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
             self.prompt_token_id_logprobs_dict
         )
         if self.pending_aux_output is not None:
+            self.model_runner_output.observed_expert_counts = (
+                self.pending_aux_output.observed_expert_counts()
+            )
             self.model_runner_output.aux_output_connector_output = (
                 self.pending_aux_output.process_output()
             )

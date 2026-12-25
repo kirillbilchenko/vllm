@@ -47,7 +47,9 @@ from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsCapturer,
     bind_routed_experts_capturer,
 )
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv, round_up
+from vllm.v1.metrics.moe import expert_counts, expert_mask
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -236,7 +238,9 @@ class PendingAuxOutput:
     field_tensors_gpu: dict[str, torch.Tensor] = field(default_factory=dict)
     extra_metadata: dict[str, str] = field(default_factory=dict)
     input_ids_gpu: torch.Tensor | None = None
+    expert_mask_gpu: torch.Tensor | None = None
     # Filled by enqueue_cpu_copy on the output copy stream.
+    expert_mask_cpu: np.ndarray | None = None
     routed_experts: np.ndarray | None = None
     field_arrays: dict[str, np.ndarray] = field(default_factory=dict)
     input_ids: np.ndarray | None = None
@@ -256,6 +260,10 @@ class PendingAuxOutput:
             self.routed_experts = self.connector._copy_to_pinned_cpu(
                 self.routed_experts_gpu, "routed_experts", slot
             )
+        if self.expert_mask_gpu is not None:
+            self.expert_mask_cpu = self.expert_mask_gpu.to(
+                "cpu", non_blocking=True
+            ).numpy()
         for name, tensor in self.field_tensors_gpu.items():
             self.field_arrays[name] = self.connector._copy_to_pinned_cpu(
                 tensor, name, slot
@@ -264,6 +272,12 @@ class PendingAuxOutput:
             self.input_ids = self.connector._copy_to_pinned_cpu(
                 self.input_ids_gpu, "input_ids", slot
             )
+
+    def observed_expert_counts(self) -> list[int] | None:
+        if self.expert_mask_cpu is None:
+            return None
+        assert self.connector.moe_slots is not None
+        return expert_counts(self.expert_mask_cpu, self.connector.moe_slots)
 
     def process_output(self) -> dict[str, AuxRequestOutput]:
         return self.connector.process_output(self)
@@ -326,6 +340,7 @@ class AuxOutputWorkerConnector(ABC):
     _d2h_slot_cursor: int = 0
     _pinned_slabs: dict[tuple[str, int], torch.Tensor] | None = None
     _max_num_batched_tokens: int = 0
+    moe_slots: list[int] | None = None
     _field_capturer: AuxFieldCapturer | None = None
 
     def __init__(
@@ -346,6 +361,22 @@ class AuxOutputWorkerConnector(ABC):
             if aux_cfg.compact_layers:
                 capturer.set_capture_layers(layer_ids)
             self._capturer = capturer
+            if (
+                vllm_config.observability_config.enable_mfu_metrics
+                and HAS_TRITON
+                and capturer.device_buffer.is_cuda
+                and vllm_config.parallel_config.data_parallel_size == 1
+                and not vllm_config.parallel_config.enable_expert_parallel
+                and len(set(layer_ids)) == len(layer_ids)
+            ):
+                # Compile for variable row counts before the first live forward.
+                expert_mask(
+                    capturer.device_buffer[:1],
+                    vllm_config.model_config.get_num_experts(),
+                )
+                self.moe_slots = (
+                    list(range(len(layer_ids))) if aux_cfg.compact_layers else layer_ids
+                )
         # Field binders are bound on the owning output rank in
         # `initialize_output_storage` so non-last PP / non-zero TP ranks stay
         # free of capture hooks.
@@ -467,6 +498,12 @@ class AuxOutputWorkerConnector(ABC):
             field_tensors_gpu=field_tensors_gpu,
             extra_metadata=extra_metadata,
         )
+        if self.moe_slots is not None and self._capturer is not None and num_rows:
+            # Count full-width IDs for all executed rows, including rejected drafts.
+            pending_output.expert_mask_gpu = expert_mask(
+                self._capturer.device_buffer[:num_rows],
+                self._vllm_config.model_config.get_num_experts(),
+            )
         with self._lock:
             assert len(self._pending_outputs) < self._max_concurrent_batches, (
                 "auxiliary output step outputs are not consumed in order"

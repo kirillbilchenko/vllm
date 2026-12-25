@@ -358,6 +358,7 @@ class ModelRunnerOutput:
 
     aux_output_connector_output: dict[str, AuxRequestOutput] | None = None
     aux_dropped_objects: list[str] | None = None
+    observed_expert_counts: list[int] | None = None
 
     # ``None`` when ``return_sampling_mask`` is off.
     sampling_masks: SamplingMaskLists | None = None

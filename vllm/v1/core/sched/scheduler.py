@@ -2720,7 +2720,9 @@ class Scheduler(SchedulerInterface):
 
         perf_stats: PerfStats | None = None
         if self.perf_metrics and self.perf_metrics.is_enabled():
-            perf_stats = self.perf_metrics.get_step_perf_stats_per_gpu(scheduler_output)
+            perf_stats = self.perf_metrics.get_step_perf_stats_per_gpu(
+                scheduler_output, model_runner_output.observed_expert_counts
+            )
 
         outputs: dict[int, list[EngineCoreOutput]] = defaultdict(list)
         # Per client: (output index, request index, num positions) of the

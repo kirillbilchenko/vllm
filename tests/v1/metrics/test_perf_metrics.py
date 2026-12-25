@@ -15,11 +15,13 @@ from transformers.models.llama4.configuration_llama4 import (
 from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 from transformers.models.qwen3_moe.configuration_qwen3_moe import Qwen3MoeConfig
 
+from tests.config_utils import create_test_vllm_config
 from vllm.config.model import ModelConfig, get_hf_text_config
 from vllm.transformers_utils.model_arch_config_convertor import (
     MODEL_ARCH_CONFIG_CONVERTORS,
     ModelArchConfigConvertorBase,
 )
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.metrics.perf import (
     _QUANT_WEIGHT_BYTE_SIZE,
     AttentionMetrics,
@@ -1748,3 +1750,63 @@ def test_attention_metrics_per_gpu_layers_sum_to_whole_model():
 
     for key, value in whole.items():
         assert per_gpu[key] * pp_size == pytest.approx(value, rel=1e-9)
+
+
+def test_observed_experts_only_change_routed_weight_bytes():
+    """Two TP ranks share 2 experts in one layer and 3 in another."""
+    metrics = FfnMetrics(
+        num_hidden_layers=2,
+        hidden_size=128,
+        activation_byte_size=2,
+        pp_size=1,
+        ffn_tp_size=2,
+        ffn_ep_size=1,
+        intermediate_size=256,
+        num_experts=8,
+        num_experts_per_tok=2,
+        moe_intermediate_size=64,
+        num_shared_experts=1,
+        num_moe_layers=2,
+        weight_byte_size=0.5,
+    )
+    ctx = ExecutionContext.from_single_request(2, 2, is_prefill=True)
+    before = metrics.get_read_bytes_breakdown(ctx, per_gpu=True)
+    per_matrix = 128 * (64 // 2) // 2
+    assert before["routed_down_weights"] == 8 * per_matrix
+    flops = metrics.get_num_flops(ctx)
+    writes = metrics.get_write_bytes(ctx)
+
+    ctx.observed_moe_layers = 2
+    ctx.active_expert_sum = 5
+    assert metrics.get_read_bytes_breakdown(ctx, per_gpu=True) == {
+        **before,
+        "routed_up_gate_weights": 2 * 5 * per_matrix,
+        "routed_down_weights": 5 * per_matrix,
+    }
+    assert metrics.get_num_flops(ctx) == flops
+    assert metrics.get_write_bytes(ctx) == writes
+
+    ctx.observed_moe_layers = 1
+    assert metrics.get_read_bytes_breakdown(ctx, per_gpu=True) == before
+
+
+def test_step_without_routes_does_not_reuse_previous_observation():
+    config = Qwen3MoeConfig(
+        architectures=["Qwen3MoeForCausalLM"],
+        num_hidden_layers=2,
+        num_experts=8,
+        num_experts_per_tok=2,
+    )
+    metrics = ModelMetrics(create_test_vllm_config(config))
+    step = SchedulerOutput.make_empty()
+    step.scheduled_cached_reqs.req_ids = ["r"]
+    step.scheduled_cached_reqs.num_computed_tokens = [8]
+    step.num_scheduled_tokens = {"r": 2}
+    step.total_num_scheduled_tokens = 2
+
+    estimate = metrics.get_step_perf_stats_per_gpu(step)
+    observed = metrics.get_step_perf_stats_per_gpu(step, [2, 3])
+    assert observed.num_read_bytes_per_gpu < estimate.num_read_bytes_per_gpu
+    assert metrics.get_step_perf_stats_per_gpu(step).num_read_bytes_per_gpu == (
+        estimate.num_read_bytes_per_gpu
+    )
